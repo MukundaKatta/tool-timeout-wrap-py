@@ -8,8 +8,6 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-_SENTINEL = object()
-
 
 class ToolTimeoutError(TimeoutError):
     """Raised when a tool call exceeds its allowed execution time."""
@@ -20,9 +18,12 @@ class ToolTimeoutError(TimeoutError):
         super().__init__(f"Tool '{tool_name}' timed out after {timeout}s.")
 
 
-def _run_with_timeout(fn: Callable, seconds: float, tool_name: str,
-                      args: tuple, kwargs: dict) -> Any:
+def _run_with_timeout(
+    fn: Callable, seconds: float, tool_name: str, args: tuple, kwargs: dict
+) -> Any:
     """Run fn(*args, **kwargs) in a daemon thread; raise ToolTimeoutError on timeout."""
+    if seconds <= 0:
+        raise ValueError(f"timeout for '{tool_name}' must be positive, got {seconds}")
     result_q: queue.Queue = queue.Queue()
 
     def target():
@@ -36,7 +37,7 @@ def _run_with_timeout(fn: Callable, seconds: float, tool_name: str,
     try:
         kind, value = result_q.get(timeout=seconds)
     except queue.Empty:
-        raise ToolTimeoutError(tool_name, seconds)
+        raise ToolTimeoutError(tool_name, seconds) from None
     if kind == "err":
         raise value
     return value
@@ -59,13 +60,16 @@ def timeout(seconds: float, tool_name: str = ""):
         def search_web(query: str) -> list[str]:
             ...
     """
+
     def decorator(fn: Callable) -> Callable:
         name = tool_name or fn.__name__
 
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             return _run_with_timeout(fn, seconds, name, args, kwargs)
+
         return wrapper
+
     return decorator
 
 
@@ -120,10 +124,21 @@ class TimeoutRegistry:
         return self._timeouts.get(tool_name, self.default_timeout)
 
     def wrap(self, tool_name: str) -> Callable:
-        """Decorator that applies the registered timeout for *tool_name*."""
+        """Decorator that applies the registered timeout for *tool_name*.
+
+        The timeout is resolved at call time, so updating the registry with
+        :meth:`set` after decoration is honored on subsequent calls.
+        """
+
         def decorator(fn: Callable) -> Callable:
-            limit = self.get(tool_name)
-            return timeout(limit, tool_name=tool_name)(fn)
+            @functools.wraps(fn)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                return _run_with_timeout(
+                    fn, self.get(tool_name), tool_name, args, kwargs
+                )
+
+            return wrapper
+
         return decorator
 
     def call(self, tool_name: str, fn: Callable, *args: Any, **kwargs: Any) -> Any:

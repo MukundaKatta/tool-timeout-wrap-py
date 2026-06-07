@@ -1,4 +1,5 @@
 """Tests for tool-timeout-wrap-py."""
+
 import time
 import pytest
 from tool_timeout_wrap import ToolTimeoutError, timeout, with_timeout, TimeoutRegistry
@@ -81,6 +82,7 @@ def test_timeout_error_is_timeout_error():
 
 # TimeoutRegistry tests
 
+
 def test_registry_default_timeout():
     reg = TimeoutRegistry(default_timeout=10.0)
     assert reg.get("unknown_tool") == 10.0
@@ -143,3 +145,40 @@ def test_registry_call_raises():
     with pytest.raises(ToolTimeoutError) as exc_info:
         reg.call("slow", slow)
     assert exc_info.value.tool_name == "slow"
+
+
+def test_registry_wrap_resolves_timeout_at_call_time():
+    """Updating the registry after decoration must affect later calls."""
+    reg = TimeoutRegistry(default_timeout=5.0)
+
+    @reg.wrap("op")
+    def op():
+        time.sleep(10)
+        return "never"
+
+    # Tighten the limit *after* the function was wrapped.
+    reg.set("op", 0.1)
+    with pytest.raises(ToolTimeoutError) as exc_info:
+        op()
+    assert exc_info.value.tool_name == "op"
+    assert exc_info.value.timeout == 0.1
+
+
+# Non-positive timeout validation
+
+
+def test_timeout_rejects_zero():
+    @timeout(0)
+    def fn():
+        return 1
+
+    with pytest.raises(ValueError):
+        fn()
+
+
+def test_with_timeout_rejects_negative():
+    def fn():
+        return 1
+
+    with pytest.raises(ValueError):
+        with_timeout(fn, -1.0)
