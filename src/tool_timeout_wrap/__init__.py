@@ -5,8 +5,10 @@ from __future__ import annotations
 import functools
 import queue
 import threading
-from dataclasses import dataclass
-from typing import Any, Callable
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Tuple, TypeVar
+
+T = TypeVar("T")
 
 
 class ToolTimeoutError(TimeoutError):
@@ -19,12 +21,23 @@ class ToolTimeoutError(TimeoutError):
 
 
 def _run_with_timeout(
-    fn: Callable, seconds: float, tool_name: str, args: tuple, kwargs: dict
-) -> Any:
-    """Run fn(*args, **kwargs) in a daemon thread; raise ToolTimeoutError on timeout."""
+    fn: Callable[..., T],
+    seconds: float,
+    tool_name: str,
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> T:
+    """Run fn(*args, **kwargs) in a daemon thread; raise ToolTimeoutError on timeout.
+
+    The work runs in a separate daemon thread and the caller waits up to
+    *seconds* for a result. On timeout a :class:`ToolTimeoutError` is raised; the
+    underlying thread is *not* forcibly terminated (Python provides no safe way
+    to do so), so the timeout is most effective for I/O-bound work that releases
+    the GIL.
+    """
     if seconds <= 0:
         raise ValueError(f"timeout for '{tool_name}' must be positive, got {seconds}")
-    result_q: queue.Queue = queue.Queue()
+    result_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=1)
 
     def target():
         try:
@@ -43,16 +56,21 @@ def _run_with_timeout(
     return value
 
 
-def timeout(seconds: float, tool_name: str = ""):
+def timeout(
+    seconds: float, tool_name: str = ""
+) -> Callable[[Callable[..., T]], Callable[..., T]]:
     """
     Decorator that enforces a per-call timeout on a tool function.
 
     Args:
-        seconds: Maximum allowed execution time in seconds.
-        tool_name: Optional label used in the ToolTimeoutError message.
+        seconds: Maximum allowed execution time in seconds. Must be positive.
+        tool_name: Optional label used in the ToolTimeoutError message. Defaults
+            to the wrapped function's ``__name__``.
 
     Raises:
         ToolTimeoutError: If the function does not complete within *seconds*.
+        ValueError: If *seconds* is not positive (raised when the wrapped
+            function is called).
 
     Example::
 
@@ -61,11 +79,11 @@ def timeout(seconds: float, tool_name: str = ""):
             ...
     """
 
-    def decorator(fn: Callable) -> Callable:
+    def decorator(fn: Callable[..., T]) -> Callable[..., T]:
         name = tool_name or fn.__name__
 
         @functools.wraps(fn)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
+        def wrapper(*args: Any, **kwargs: Any) -> T:
             return _run_with_timeout(fn, seconds, name, args, kwargs)
 
         return wrapper
@@ -73,7 +91,9 @@ def timeout(seconds: float, tool_name: str = ""):
     return decorator
 
 
-def with_timeout(fn: Callable, seconds: float, *args: Any, **kwargs: Any) -> Any:
+def with_timeout(
+    fn: Callable[..., T], seconds: float, *args: Any, **kwargs: Any
+) -> T:
     """
     Call *fn* with *args*/*kwargs* and enforce a timeout.
 
@@ -109,10 +129,7 @@ class TimeoutRegistry:
     """
 
     default_timeout: float = 30.0
-    _timeouts: dict = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        self._timeouts: dict[str, float] = {}
+    _timeouts: Dict[str, float] = field(default_factory=dict)
 
     def set(self, tool_name: str, seconds: float) -> "TimeoutRegistry":
         """Register a timeout for a specific tool."""
@@ -123,16 +140,18 @@ class TimeoutRegistry:
         """Return the timeout for a tool, falling back to default."""
         return self._timeouts.get(tool_name, self.default_timeout)
 
-    def wrap(self, tool_name: str) -> Callable:
+    def wrap(
+        self, tool_name: str
+    ) -> Callable[[Callable[..., T]], Callable[..., T]]:
         """Decorator that applies the registered timeout for *tool_name*.
 
         The timeout is resolved at call time, so updating the registry with
         :meth:`set` after decoration is honored on subsequent calls.
         """
 
-        def decorator(fn: Callable) -> Callable:
+        def decorator(fn: Callable[..., T]) -> Callable[..., T]:
             @functools.wraps(fn)
-            def wrapper(*args: Any, **kwargs: Any) -> Any:
+            def wrapper(*args: Any, **kwargs: Any) -> T:
                 return _run_with_timeout(
                     fn, self.get(tool_name), tool_name, args, kwargs
                 )
@@ -141,7 +160,9 @@ class TimeoutRegistry:
 
         return decorator
 
-    def call(self, tool_name: str, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+    def call(
+        self, tool_name: str, fn: Callable[..., T], *args: Any, **kwargs: Any
+    ) -> T:
         """Call *fn* under the timeout registered for *tool_name*."""
         limit = self.get(tool_name)
         return _run_with_timeout(fn, limit, tool_name, args, kwargs)
